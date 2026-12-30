@@ -51,7 +51,6 @@ resource containerAppsEnv 'Microsoft.App/managedEnvironments@2023-05-01' = {
         sharedKey: logAnalytics.listKeys().primarySharedKey
       }
     }
-    daprAIConnectionString: appInsights.properties.ConnectionString
     zoneRedundant: false
   }
 }
