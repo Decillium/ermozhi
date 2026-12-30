@@ -40,18 +40,6 @@ jobs:
   azurite-integration:
     name: Azurite Integration Tests
     runs-on: ubuntu-latest
-    services:
-      azurite:
-        image: mcr.microsoft.com/azure-storage/azurite:latest
-        ports:
-          - 10000:10000
-          - 10001:10001
-          - 10002:10002
-        options: >-
-          --health-cmd="node -e \"require('net').connect(10000,'127.0.0.1').on('connect',()=>process.exit(0)).on('error',()=>process.exit(1))\""
-          --health-interval=5s
-          --health-timeout=5s
-          --health-retries=10
     steps:
       - name: Checkout code
         uses: actions/checkout@v4
@@ -67,5 +55,45 @@ jobs:
       - name: Install dependencies (frozen)
         run: uv sync --frozen --extra dev
 
+      - name: Start Azurite emulator
+        run: |
+          docker run -d --name azurite \
+            -p 10000:10000 -p 10001:10001 -p 10002:10002 \
+            mcr.microsoft.com/azure-storage/azurite:latest \
+            azurite --blobHost 0.0.0.0 --queueHost 0.0.0.0 --tableHost 0.0.0.0 --skipApiVersionCheck
+
+      - name: Wait for Azurite readiness
+        run: |
+          python3 - <<'EOF'
+          import socket
+          import sys
+          import time
+
+          def _can_connect(port: int) -> bool:
+              try:
+                  with socket.create_connection(("127.0.0.1", port), timeout=1.0):
+                      return True
+              except OSError:
+                  return False
+
+          ports = (10000, 10001, 10002)
+          deadline = time.time() + 60
+          while time.time() < deadline:
+              if all(_can_connect(p) for p in ports):
+                  print("Azurite ready on ports 10000, 10001, 10002.")
+                  sys.exit(0)
+              time.sleep(1.0)
+          print("Timed out waiting for Azurite.", file=sys.stderr)
+          sys.exit(1)
+          EOF
+
       - name: Run Azurite integration tests
         run: uv run --no-sync pytest tests/integration -m integration
+
+      - name: Show Azurite logs on failure
+        if: failure()
+        run: docker logs azurite || true
+
+      - name: Stop Azurite emulator
+        if: always()
+        run: docker rm -f azurite || true
