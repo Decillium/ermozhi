@@ -1,178 +1,307 @@
+"""Full async 7-stage WorkerPipeline orchestrated purely via narrow Protocols."""
+
+from __future__ import annotations
+
 import logging
-from typing import Dict, Any, Optional, Tuple
+from dataclasses import dataclass
+from typing import Any
 
 from src.contracts.v1 import (
-    IntelligenceInput,
-    IntelligenceOutput,
-    ExtractionIntent,
     DecisionInput,
-    DecisionOutput,
+    IntelligenceInput,
     LanguageInput,
-    LanguageOutput,
-    MarketDataSnapshot,
-    Money
+    Money,
+    PolicyConfig,
+    ProcessingStatus,
+    Quantity,
+    SecurityRiskLevel,
+    WorkItemEnvelope,
 )
-from src.intelligence.adapter import GeminiIntelligenceAdapter
-from src.decision_engine.engine import DecisionEngine
 from src.data.reader import MarketSnapshotReader
-from src.language.engine import LanguageEngine
-from src.channels.meta.client import MetaWhatsAppClient
-from src.data.storage.blob_repo import BlobStorageRepository
+from src.decision_engine import DecisionEngine
+from src.language import LanguageEngine, RenderedResponse
+from src.platform.ports import (
+    DedupStore,
+    ExtractionProvider,
+    MediaChannel,
+    ObjectStore,
+    TargetCipher,
+)
+from src.platform.security import build_target_aad
+from src.platform.telemetry import TelemetryManager
+from src.settings import AppSettings
+from src.worker.session_manager import ClarificationSessionManager
 
-logger = logging.getLogger("WorkerPipeline")
+logger = logging.getLogger(__name__)
+
+
+@dataclass(frozen=True)
+class PipelineResult:
+    """Typed execution summary emitted by `WorkerPipeline.process_envelope()`."""
+
+    status: str
+    message_id: str
+    action: str | None = None
+    outbound_text_id: str | None = None
+    outbound_audio_id: str | None = None
 
 
 class WorkerPipeline:
-    """
-    End-to-end asynchronous processing pipeline executed by private worker replicas:
-    1. Multimodal Entity Extraction (Gemini Intelligence Adapter)
-    2. Deterministic Post-Validation & Clarification Branch
-    3. Low-latency Market Snapshot Lookup (< 50ms)
-    4. Pure Decision Engine Evaluation
-    5. Localized Tamil/English Language & Voice Synthesis (Language Engine)
-    6. Proactive Outbound Channel Dispatch (Meta WhatsApp Cloud API)
-    """
+    """Async 7-stage message pipeline with zero cleartext PII persistence or logging."""
 
     def __init__(
         self,
-        repository: Optional[BlobStorageRepository] = None,
-        intelligence_adapter: Optional[GeminiIntelligenceAdapter] = None,
-        snapshot_reader: Optional[MarketSnapshotReader] = None,
-        language_engine: Optional[LanguageEngine] = None,
-        meta_client: Optional[MetaWhatsAppClient] = None
-    ):
-        self.repository = repository or BlobStorageRepository()
-        self.intelligence = intelligence_adapter or GeminiIntelligenceAdapter(repository=self.repository)
-        self.snapshot_reader = snapshot_reader or MarketSnapshotReader(repository=self.repository)
-        self.language = language_engine or LanguageEngine(repository=self.repository)
-        self.meta_client = meta_client or MetaWhatsAppClient()
+        *,
+        settings: AppSettings,
+        policy: PolicyConfig,
+        object_store: ObjectStore,
+        dedup_store: DedupStore,
+        session_manager: ClarificationSessionManager,
+        snapshot_reader: MarketSnapshotReader,
+        decision_engine: DecisionEngine,
+        extraction_provider: ExtractionProvider,
+        language_engine: LanguageEngine,
+        media_channel: MediaChannel,
+        target_cipher: TargetCipher,
+    ) -> None:
+        self.settings = settings
+        self.policy = policy
+        self.object_store = object_store
+        self.dedup_store = dedup_store
+        self.session_manager = session_manager
+        self.snapshot_reader = snapshot_reader
+        self.decision_engine = decision_engine
+        self.extraction_provider = extraction_provider
+        self.language_engine = language_engine
+        self.media_channel = media_channel
+        self.target_cipher = target_cipher
 
-    async def _dispatch_outbound(
+    async def _send_rendered(
         self,
-        work_item: Dict[str, Any],
-        lang_output: LanguageOutput,
-        correlation_id: str
-    ) -> Dict[str, Any]:
-        """
-        Dispatches localized recommendation/clarification via Meta WhatsApp Cloud API.
-        """
-        participant_ref = work_item.get("participant_ref") or work_item.get("input", {}).get("from", "+919876543210")
-        enqueued_at = work_item.get("enqueued_at") or work_item.get("received_at")
+        envelope: WorkItemEnvelope,
+        rendered: RenderedResponse,
+    ) -> tuple[str | None, str | None]:
+        """Decrypt delivery target in memory ONLY at send time, then transmit."""
+        aad = build_target_aad(
+            envelope.message_id,
+            envelope.participant_ref,
+            envelope.conversation_ref,
+        )
+        target = self.target_cipher.decrypt(envelope.encrypted_target, aad=aad)
 
-        return await self.meta_client.send_message(
-            to_phone=participant_ref,
-            text=lang_output.text_content,
-            media_url=lang_output.media_ref,
-            inbound_timestamp=enqueued_at,
-            correlation_id=correlation_id
+        text_id = await self.media_channel.send_text(
+            target,
+            rendered.output.text_content,
+            inbound_timestamp=envelope.received_at,
         )
 
-    async def process_work_item(self, work_item: Dict[str, Any]) -> Dict[str, Any]:
-        """
-        Processes a leased inbox work item through the 6-stage pipeline.
-        """
-        message_id = work_item.get("message_id", "unknown")
-        input_data = work_item.get("input", {})
-        kind = input_data.get("kind", "text")
-        text = input_data.get("text")
-        media_ref = input_data.get("media_ref")
-        media_content_type = input_data.get("media_content_type")
-        locale_hint = work_item.get("locale_hint", "ta-IN")
-        correlation_id = work_item.get("correlation_id", "corr_unknown")
+        audio_id: str | None = None
+        if rendered.audio_bytes is not None:
+            try:
+                uploaded_id = await self.media_channel.upload_media(
+                    rendered.audio_bytes,
+                    mime_type=rendered.output.media_content_type or "audio/mpeg",
+                    filename=f"{envelope.message_id}.mp3",
+                )
+                audio_id = await self.media_channel.send_audio(target, uploaded_id)
+            except Exception as exc:
+                logger.warning(
+                    "Outbound voice delivery failed (%s); degraded cleanly to text-only.",
+                    type(exc).__name__,
+                )
+        return text_id, audio_id
 
-        logger.info(f"Starting processing for message '{message_id}' (kind={kind}, locale={locale_hint})...")
-
-        # -------------------------------------------------------------
-        # Stage 1: Multimodal Entity Extraction
-        # -------------------------------------------------------------
-        intel_input = IntelligenceInput(
-            message_id=message_id,
-            kind=kind,
-            text=text,
-            media_ref=media_ref,
-            media_content_type=media_content_type,
-            locale_hint=locale_hint,
-            correlation_id=correlation_id
-        )
-        extraction: IntelligenceOutput = self.intelligence.process_input(intel_input)
-        logger.info(f"Extraction result: crop={extraction.crop}, variety={extraction.variety}, price={extraction.offered_price}, intent={extraction.intent}")
-
-        # -------------------------------------------------------------
-        # Stage 2: Clarification Branch (Skip Decision Engine if info missing)
-        # -------------------------------------------------------------
-        is_voice = (kind == "audio")
-        lang_input = LanguageInput(
-            message_id=message_id,
-            channel=work_item.get("channel", "whatsapp"),
-            kind="voice" if is_voice else "text",
-            locale_hint=locale_hint
+    async def _safe_mark_status(
+        self,
+        envelope: WorkItemEnvelope,
+        status: ProcessingStatus,
+    ) -> None:
+        await self.dedup_store.mark_status(
+            envelope.provider,
+            envelope.provider_message_id,
+            status,
         )
 
-        if extraction.intent == ExtractionIntent.CLARIFICATION_NEEDED or extraction.missing_fields:
-            logger.info(f"Clarification needed for fields: {extraction.missing_fields}. Bypassing Decision Engine.")
-            lang_output: LanguageOutput = await self.language.render_clarification(
-                missing_fields=extraction.missing_fields,
-                input_dto=lang_input
+    async def process_envelope(self, envelope: WorkItemEnvelope) -> PipelineResult:
+        """Execute Stages 0-7 for a dequeued `WorkItemEnvelope`."""
+        token = TelemetryManager.set_trace_context(
+            correlation_id=envelope.correlation_id,
+            message_id=envelope.message_id,
+            provider_message_id=envelope.provider_message_id,
+            participant_ref=envelope.participant_ref,
+        )
+        try:
+            locale = envelope.locale_hint or self.policy.default_locale
+            is_voice = envelope.input.kind == "audio"
+            lang_input = LanguageInput(
+                message_id=envelope.message_id,
+                channel=envelope.channel,
+                kind="voice" if is_voice else "text",
+                locale_hint=locale,
             )
-            # Stage 6: Outbound dispatch
-            delivery_res = await self._dispatch_outbound(work_item, lang_output, correlation_id)
-            return {
-                "status": "CLARIFICATION_NEEDED",
-                "message_id": message_id,
-                "extraction": extraction.model_dump(),
-                "decision": None,
-                "delivery_payload": lang_output.model_dump(),
-                "delivery_result": delivery_res
-            }
 
-        # -------------------------------------------------------------
-        # Stage 3: Low-Latency Market Snapshot Lookup
-        # -------------------------------------------------------------
-        crop = extraction.crop or "Turmeric"
-        variety = extraction.variety or "Finger"
-        district = extraction.location or "Erode"
-        snapshot = self.snapshot_reader.get_latest_snapshot(
-            commodity=crop,
-            variety=variety,
-            district=district
-        )
+            # Stage 0: Stage 1A HIGH_RISK short-circuit (0 LLM calls, session untouched)
+            if envelope.stage_1a_verdict.level == SecurityRiskLevel.HIGH_RISK:
+                logger.warning(
+                    "Stage 1A HIGH_RISK short-circuit (reasons=%s).",
+                    ",".join(envelope.stage_1a_verdict.reason_codes),
+                )
+                refusal = await self.language_engine.render_security_refusal(lang_input)
+                text_id, _ = await self._send_rendered(envelope, refusal)
+                await self._safe_mark_status(envelope, ProcessingStatus.REFUSED_SECURITY)
+                return PipelineResult(
+                    status="REFUSED_SECURITY_1A",
+                    message_id=envelope.message_id,
+                    outbound_text_id=text_id,
+                )
 
-        # -------------------------------------------------------------
-        # Stage 4: Pure Decision Engine Evaluation
-        # -------------------------------------------------------------
-        decision_input = DecisionInput(
-            request_id=message_id,
-            crop=crop,
-            variety=variety,
-            district=district,
-            offered_price=Money(value=float(extraction.offered_price or 1.0), unit=extraction.unit or "quintal"),
-            historical_data=snapshot,
-            extraction_confidence=extraction.confidence,
-            policy_version="1.0.0",
-            engine_version="1.0.0"
-        )
-        engine = DecisionEngine()
-        decision: DecisionOutput = engine.evaluate(decision_input)
-        logger.info(f"Decision evaluated: action={decision.action}, offer_ratio={decision.offer_ratio:.2f}")
+            # Stage 1: Inbound audio download (real 2-step Meta Media API)
+            intel_input = IntelligenceInput(
+                message_id=envelope.message_id,
+                kind=envelope.input.kind,
+                text=envelope.stage_1a_verdict.sanitized_text or envelope.input.text,
+                media_id=envelope.input.media_id,
+                media_ref=envelope.input.media_ref,
+                media_content_type=envelope.input.media_content_type,
+                locale_hint=locale,
+                correlation_id=envelope.correlation_id,
+            )
 
-        # -------------------------------------------------------------
-        # Stage 5: Localized Response & TTS Synthesis
-        # -------------------------------------------------------------
-        lang_output: LanguageOutput = await self.language.render_decision(
-            decision=decision,
-            input_dto=lang_input
-        )
+            # Stage 2: Single-call Stage 1B Extraction + Safety Classification
+            if is_voice:
+                if not envelope.input.media_id:
+                    clarify = await self.language_engine.render_clarification(
+                        ("variety", "offered_price"), lang_input
+                    )
+                    text_id, audio_id = await self._send_rendered(envelope, clarify)
+                    await self._safe_mark_status(
+                        envelope, ProcessingStatus.WAITING_FOR_CLARIFICATION
+                    )
+                    return PipelineResult(
+                        status="CLARIFICATION_NEEDED",
+                        message_id=envelope.message_id,
+                        outbound_text_id=text_id,
+                        outbound_audio_id=audio_id,
+                    )
+                audio_bytes, mime_type = await self.media_channel.fetch_media(
+                    envelope.input.media_id,
+                    expected_mime=envelope.input.media_content_type,
+                )
+                extraction = await self.extraction_provider.extract_from_audio(
+                    intel_input,
+                    audio_bytes=audio_bytes,
+                    mime_type=mime_type,
+                )
+            else:
+                sanitized = envelope.stage_1a_verdict.sanitized_text or envelope.input.text or ""
+                extraction = await self.extraction_provider.extract_from_text(
+                    intel_input,
+                    sanitized_text=sanitized,
+                )
 
-        # -------------------------------------------------------------
-        # Stage 6: Proactive Outbound Channel Dispatch
-        # -------------------------------------------------------------
-        delivery_res = await self._dispatch_outbound(work_item, lang_output, correlation_id)
+            if extraction.security_classification == SecurityRiskLevel.HIGH_RISK:
+                logger.warning(
+                    "Stage 1B HIGH_RISK short-circuit (reason=%s).",
+                    extraction.security_reason or "UNSPECIFIED",
+                )
+                refusal = await self.language_engine.render_security_refusal(lang_input)
+                text_id, _ = await self._send_rendered(envelope, refusal)
+                await self._safe_mark_status(envelope, ProcessingStatus.REFUSED_SECURITY)
+                return PipelineResult(
+                    status="REFUSED_SECURITY_1B",
+                    message_id=envelope.message_id,
+                    outbound_text_id=text_id,
+                )
 
+            # Stage 3: 15-Minute Multi-Turn Clarification State Machine
+            turn = await self.session_manager.resolve_turn(
+                participant_ref=envelope.participant_ref,
+                extraction=extraction,
+                locale_hint=locale,
+            )
+            if turn.status != "READY" or turn.draft is None:
+                clarify = await self.language_engine.render_clarification(
+                    turn.missing_fields, lang_input
+                )
+                text_id, audio_id = await self._send_rendered(envelope, clarify)
+                await self._safe_mark_status(envelope, ProcessingStatus.WAITING_FOR_CLARIFICATION)
+                return PipelineResult(
+                    status=turn.status,
+                    message_id=envelope.message_id,
+                    outbound_text_id=text_id,
+                    outbound_audio_id=audio_id,
+                )
+
+            draft = turn.draft
+            if draft.variety is None or draft.offered_price is None:
+                clarify = await self.language_engine.render_clarification(
+                    ("variety", "offered_price"), lang_input
+                )
+                text_id, audio_id = await self._send_rendered(envelope, clarify)
+                await self._safe_mark_status(envelope, ProcessingStatus.WAITING_FOR_CLARIFICATION)
+                return PipelineResult(
+                    status="NEEDS_CLARIFICATION",
+                    message_id=envelope.message_id,
+                    outbound_text_id=text_id,
+                    outbound_audio_id=audio_id,
+                )
+            crop = draft.crop or self.policy.scope.crop
+            district = draft.location or self.policy.scope.district
+            unit = draft.unit or self.policy.units.canonical_unit
+
+            # Stage 4: Bounded LRU+TTL Market Snapshot Lookup
+            snapshot = await self.snapshot_reader.get_latest_snapshot(
+                commodity=crop,
+                variety=draft.variety,
+                district=district,
+            )
+
+            # Stage 5: Pure Policy-Injected Decision Engine
+            quantity = (
+                Quantity(value=draft.quantity, unit=unit) if draft.quantity is not None else None
+            )
+            decision_input = DecisionInput(
+                request_id=envelope.message_id,
+                crop=crop,
+                variety=draft.variety,
+                district=district,
+                offered_price=Money(value=draft.offered_price, unit=unit),
+                quantity=quantity,
+                historical_data=snapshot,
+                extraction_confidence=extraction.confidence,
+                policy_version=self.policy.policy_version,
+            )
+            decision = self.decision_engine.evaluate(decision_input)
+
+            # Stage 6: Evidence-Bound Templates + In-Memory Edge TTS
+            rendered = await self.language_engine.render_decision(decision, lang_input)
+
+            # Stage 7: Just-in-Time Decrypt & Outbound Meta Media Send
+            text_id, audio_id = await self._send_rendered(envelope, rendered)
+            if turn.session_id is not None:
+                await self.session_manager.clear_session(
+                    envelope.participant_ref,
+                    session_id=turn.session_id,
+                )
+            await self._safe_mark_status(envelope, ProcessingStatus.DELIVERED)
+
+            return PipelineResult(
+                status="SUCCESS",
+                message_id=envelope.message_id,
+                action=decision.action.value,
+                outbound_text_id=text_id,
+                outbound_audio_id=audio_id,
+            )
+        finally:
+            TelemetryManager.reset_trace_context(token)
+
+    async def handle_queue_item(self, envelope: WorkItemEnvelope) -> dict[str, Any]:
+        """Convenience dict serializer for diagnostics/tests."""
+        res = await self.process_envelope(envelope)
         return {
-            "status": "SUCCESS",
-            "message_id": message_id,
-            "extraction": extraction.model_dump(),
-            "decision": decision.model_dump(),
-            "delivery_payload": lang_output.model_dump(),
-            "delivery_result": delivery_res
+            "status": res.status,
+            "message_id": res.message_id,
+            "action": res.action,
+            "outbound_text_id": res.outbound_text_id,
+            "outbound_audio_id": res.outbound_audio_id,
         }

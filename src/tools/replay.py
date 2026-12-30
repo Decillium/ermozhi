@@ -1,142 +1,107 @@
-import os
-import sys
-import json
-import logging
-import datetime
+"""Async operator CLI for inspecting and replaying `inbound-dlq` messages."""
+
+from __future__ import annotations
+
 import argparse
-from typing import Optional, Dict, Any, List
+import asyncio
+import logging
+import sys
+from typing import Any
 
-from src.data.storage.blob_repo import BlobStorageRepository, BlobPathBuilder
+from src.platform.azure_storage import AsyncAzureWorkQueue, create_azure_storage_clients
+from src.platform.ports import WorkQueue
+from src.platform.telemetry import TelemetryManager
+from src.settings import AppSettings, get_settings
 
-logger = logging.getLogger("EventReplayTool")
+logger = logging.getLogger(__name__)
 
 
 class EventReplayManager:
-    """
-    Operator tooling to inspect and safely replay failed/poison messages
-    from work/dead-letter/ or historical events/ back into inbox/ with audit logging.
-    """
+    """Replays dead-lettered messages preserving `correlation_id` and `conversation_ref`."""
 
-    def __init__(self, repository: Optional[BlobStorageRepository] = None):
-        self.repository = repository or BlobStorageRepository()
+    def __init__(self, work_queue: WorkQueue) -> None:
+        self.work_queue = work_queue
 
-    def list_dead_letters(self) -> List[Dict[str, Any]]:
-        """
-        Lists all messages currently in the Dead-Letter Queue (work/dead-letter/).
-        """
-        blobs = self.repository.list_blobs(prefix="work/dead-letter/")
-        results = []
-        for blob_path in blobs:
-            data = self.repository.load_json(blob_path)
-            if data and isinstance(data, dict):
-                results.append({
-                    "blob_path": blob_path,
-                    "message_id": data.get("message_id", os.path.basename(blob_path)[:-5]),
-                    "dead_lettered_at": data.get("dead_lettered_at"),
-                    "error_reason": data.get("error_reason"),
-                    "payload": data
-                })
-        return results
+    async def list_dead_letters(self, *, limit: int = 50) -> list[dict[str, Any]]:
+        """List pending poison messages currently residing in `inbound-dlq`."""
+        return await self.work_queue.list_dead_letters(limit=limit)
 
-    def replay_dead_letter(
+    async def replay_dead_letter(
         self,
-        message_id: str,
-        operator_id: str = "operator_manual",
-        reason: str = "Manual investigation and bug fix deployed"
-    ) -> Dict[str, Any]:
-        """
-        Replays a dead-lettered message back into inbox/ with audit metadata and attempt count reset.
-        """
-        dlq_path = BlobPathBuilder.work_dead_letter_path(message_id)
-        dlq_data = self.repository.load_json(dlq_path)
-
-        if not dlq_data:
-            raise ValueError(f"No dead-letter message found for message_id '{message_id}' at '{dlq_path}'.")
-
-        # Extract original inbox payload
-        original_payload = dlq_data.get("original_payload") or dlq_data
-        
-        # Reset attempt and attach audit trail
-        replayed_work_item = dict(original_payload)
-        replayed_work_item["message_id"] = message_id
-        replayed_work_item["attempt"] = 1
-        replayed_work_item["replayed_at"] = datetime.datetime.now(datetime.timezone.utc).isoformat()
-        replayed_work_item["replayed_by"] = operator_id
-        replayed_work_item["replay_reason"] = reason
-
-        inbox_path = f"inbox/{message_id}.json"
-        self.repository.save_json(inbox_path, replayed_work_item)
-        self.repository.delete_blob(dlq_path)
-
-        logger.info(f"Replayed message '{message_id}' from dead-letter to inbox (Operator: {operator_id}, Reason: {reason}).")
-        return replayed_work_item
-
-    def replay_from_event(
-        self,
-        event_path: str,
-        operator_id: str = "operator_manual",
-        reason: str = "Event log re-ingestion"
-    ) -> Dict[str, Any]:
-        """
-        Re-enqueues an event from the immutable event log back into inbox/.
-        """
-        event_data = self.repository.load_json(event_path)
-        if not event_data:
-            raise ValueError(f"Event blob not found at '{event_path}'.")
-
-        payload = event_data.get("payload", {})
-        message_id = event_data.get("message_id") or payload.get("message_id") or f"msg_{datetime.datetime.now(datetime.timezone.utc).strftime('%Y%m%d%H%M%S')}"
-
-        work_item = {
-            "message_id": message_id,
-            "event_id": event_data.get("event_id"),
-            "provider": payload.get("provider", "meta_whatsapp"),
-            "channel": payload.get("channel", "whatsapp"),
-            "status": "ACCEPTED",
-            "enqueued_at": datetime.datetime.now(datetime.timezone.utc).isoformat(),
-            "input": payload.get("input", {}),
-            "participant_ref": payload.get("participant_ref"),
-            "locale_hint": payload.get("locale_hint", "ta-IN"),
-            "attempt": 1,
-            "replayed_at": datetime.datetime.now(datetime.timezone.utc).isoformat(),
-            "replayed_by": operator_id,
-            "replay_reason": reason
-        }
-
-        inbox_path = f"inbox/{message_id}.json"
-        self.repository.save_json(inbox_path, work_item)
-        logger.info(f"Replayed historical event '{event_path}' to '{inbox_path}'.")
-        return work_item
+        dlq_message_id: str,
+        *,
+        operator_id: str = "cli_operator",
+        reason: str = "Manual operator replay",
+    ) -> str:
+        """Requeue a DLQ message back onto `inbound-work` and return its new queue ID."""
+        new_id = await self.work_queue.requeue_dead_letter(
+            dlq_message_id,
+            operator=operator_id,
+            reason=reason,
+        )
+        logger.info(
+            "Replayed DLQ item %s -> inbound-work id=%s (operator=%s, reason=%s).",
+            dlq_message_id,
+            new_id,
+            operator_id,
+            reason,
+        )
+        return new_id
 
 
-def main():
-    parser = argparse.ArgumentParser(description="Ermozhi - Event Replay & DLQ Management CLI")
-    parser.add_argument("--list-dlq", action="store_true", help="List all dead-lettered messages")
-    parser.add_argument("--replay-dlq", type=str, help="Message ID to replay from DLQ")
-    parser.add_argument("--replay-event", type=str, help="Blob path of historical event to replay")
-    parser.add_argument("--operator", type=str, default="cli_operator", help="Operator username/identity")
-    parser.add_argument("--reason", type=str, default="CLI manual replay", help="Reason for replaying message")
+async def _run_cli(args: argparse.Namespace, settings: AppSettings) -> int:
+    clients = create_azure_storage_clients(settings)
+    try:
+        queue = AsyncAzureWorkQueue(
+            clients.queue_service,
+            inbound_queue=settings.queue_inbound,
+            dlq_queue=settings.queue_dlq,
+        )
+        manager = EventReplayManager(queue)
+        if args.list_dlq:
+            items = await manager.list_dead_letters()
+            logger.info("Dead-letter queue contains %d item(s).", len(items))
+            for item in items:
+                logger.info(
+                    "DLQ id=%s msg=%s code=%s reason=%s",
+                    item.get("dlq_message_id"),
+                    item.get("original_message_id"),
+                    item.get("error_code"),
+                    item.get("reason"),
+                )
+            return 0
+        if args.replay_dlq:
+            await manager.replay_dead_letter(
+                args.replay_dlq,
+                operator_id=args.operator,
+                reason=args.reason,
+            )
+            return 0
+        logger.error("No action provided. Use --list-dlq or --replay-dlq <id>.")
+        return 2
+    finally:
+        await clients.close()
 
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description="Ermozhi v2 DLQ Replay CLI")
+    parser.add_argument("--list-dlq", action="store_true", help="List dead-lettered messages")
+    parser.add_argument("--replay-dlq", type=str, help="DLQ message ID or dlq_id to replay")
+    parser.add_argument("--operator", type=str, default="cli_operator", help="Operator identity")
+    parser.add_argument("--reason", type=str, default="Manual replay", help="Audit reason")
     args = parser.parse_args()
-    manager = EventReplayManager()
 
-    if args.list_dlq:
-        dlq_items = manager.list_dead_letters()
-        print(f"\n--- DEAD-LETTER QUEUE ({len(dlq_items)} items) ---")
-        for item in dlq_items:
-            print(f"Message ID : {item['message_id']}")
-            print(f"Failed At  : {item['dead_lettered_at']}")
-            print(f"Reason     : {item['error_reason']}")
-            print("-" * 50)
-    elif args.replay_dlq:
-        res = manager.replay_dead_letter(args.replay_dlq, operator_id=args.operator, reason=args.reason)
-        print(f"Successfully replayed {args.replay_dlq} into inbox/.")
-    elif args.replay_event:
-        res = manager.replay_from_event(args.replay_event, operator_id=args.operator, reason=args.reason)
-        print(f"Successfully replayed event {args.replay_event} into inbox/ as message {res['message_id']}.")
-    else:
-        parser.print_help()
+    settings = get_settings()
+    TelemetryManager.configure_logging(
+        settings.log_level,
+        json_logs=(settings.app_env == "production"),
+    )
+    try:
+        return asyncio.run(_run_cli(args, settings))
+    except Exception:
+        logger.exception("Replay CLI failed.")
+        return 1
 
 
 if __name__ == "__main__":
-    main()
+    sys.exit(main())

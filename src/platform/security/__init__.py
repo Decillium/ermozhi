@@ -1,0 +1,95 @@
+"""Platform security primitives: signatures, SSRF/key sanitization, crypto, identity, Stage 1A."""
+
+from src.contracts.v1.common import (
+    BSUID_PATTERN,
+    E164_DIGITS_PATTERN,
+    DeliveryTarget,
+    EncryptedDeliveryTarget,
+)
+from src.contracts.v1.security import (
+    SecurityRiskLevel,
+    SecurityVerdict,
+)
+from src.platform.security.crypto import (
+    AES_256_KEY_BYTES,
+    GCM_NONCE_BYTES,
+    AesGcmTargetCipher,
+    EncryptionError,
+    build_target_aad,
+)
+from src.platform.security.gate import DeterministicSecurityGate
+from src.platform.security.hmac_identity import (
+    InvalidIdentityError,
+    build_conversation_ref,
+    compute_participant_ref,
+    is_valid_bsuid,
+    normalize_e164_phone,
+    resolve_delivery_target,
+)
+from src.platform.security.sanitizer import (
+    ALLOWED_AUDIO_MIME_TYPES,
+    DEFAULT_APPROVED_CDN_DOMAINS,
+    MAX_AUDIO_DURATION_SECONDS,
+    MAX_MEDIA_SIZE_BYTES,
+    SAFE_KEY_REGEX,
+    MediaValidationError,
+    SSRFProtectionError,
+    UnsafeKeyError,
+    is_allowed_domain,
+    is_ip_address,
+    is_private_or_restricted_ip,
+    stream_media_with_cap,
+    validate_media_payload,
+    validate_media_url,
+    validate_media_url_async,
+    validate_safe_key,
+)
+from src.platform.security.signature import (
+    SecurityConfigurationError,
+    SecurityError,
+    SignatureVerificationError,
+    verify_meta_signature,
+    verify_meta_verify_token,
+)
+
+__all__ = [
+    "AES_256_KEY_BYTES",
+    "ALLOWED_AUDIO_MIME_TYPES",
+    "BSUID_PATTERN",
+    "DEFAULT_APPROVED_CDN_DOMAINS",
+    "E164_DIGITS_PATTERN",
+    "GCM_NONCE_BYTES",
+    "MAX_AUDIO_DURATION_SECONDS",
+    "MAX_MEDIA_SIZE_BYTES",
+    "SAFE_KEY_REGEX",
+    "AesGcmTargetCipher",
+    "DeliveryTarget",
+    "DeterministicSecurityGate",
+    "EncryptedDeliveryTarget",
+    "EncryptionError",
+    "InvalidIdentityError",
+    "MediaValidationError",
+    "SSRFProtectionError",
+    "SecurityConfigurationError",
+    "SecurityError",
+    "SecurityRiskLevel",
+    "SecurityVerdict",
+    "SignatureVerificationError",
+    "UnsafeKeyError",
+    "build_conversation_ref",
+    "build_target_aad",
+    "compute_participant_ref",
+    "is_allowed_domain",
+    "is_ip_address",
+    "is_private_or_restricted_ip",
+    "is_valid_bsuid",
+    "normalize_e164_phone",
+    "resolve_delivery_target",
+    "stream_media_with_cap",
+    "validate_media_payload",
+    "validate_media_url",
+    "validate_media_url_async",
+    "validate_safe_key",
+    "verify_meta_signature",
+    "verify_meta_verify_token",
+]

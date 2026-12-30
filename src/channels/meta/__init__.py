@@ -1,3 +1,3 @@
-from src.channels.meta.client import MetaWhatsAppClient, MetaDeliveryError
+from src.channels.meta.client import MetaDeliveryError, MetaWhatsAppClient
 
-__all__ = ["MetaWhatsAppClient", "MetaDeliveryError"]
+__all__ = ["MetaDeliveryError", "MetaWhatsAppClient"]

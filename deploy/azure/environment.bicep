@@ -7,10 +7,13 @@ param environmentName string = 'prod'
 @description('Log Analytics Workspace Retention in Days')
 param logRetentionDays int = 30
 
+@description('Daily Log Analytics ingestion cap in GB (Azure for Students cost guardrail)')
+param logDailyQuotaGb string = '0.1'
+
 var prefix = 'ermozhi-${environmentName}'
 var uniqueSuffix = substring(uniqueString(resourceGroup().id), 0, 6)
 
-// 1. Log Analytics Workspace
+// 1. Log Analytics Workspace (capped at 0.1 GB/day, 30-day retention)
 resource logAnalytics 'Microsoft.OperationalInsights/workspaces@2022-10-01' = {
   name: '${prefix}-logs-${uniqueSuffix}'
   location: location
@@ -19,6 +22,9 @@ resource logAnalytics 'Microsoft.OperationalInsights/workspaces@2022-10-01' = {
       name: 'PerGB2018'
     }
     retentionInDays: logRetentionDays
+    workspaceCapping: {
+      dailyQuotaGb: json(logDailyQuotaGb)
+    }
   }
 }
 
@@ -33,7 +39,7 @@ resource appInsights 'Microsoft.Insights/components@2020-02-02' = {
   }
 }
 
-// 3. Azure Container Apps Managed Environment
+// 3. Azure Container Apps Managed Environment (Consumption tier, scale-to-zero)
 resource containerAppsEnv 'Microsoft.App/managedEnvironments@2023-05-01' = {
   name: '${prefix}-aca-env-${uniqueSuffix}'
   location: location
@@ -50,7 +56,7 @@ resource containerAppsEnv 'Microsoft.App/managedEnvironments@2023-05-01' = {
   }
 }
 
-// 4. Azure Key Vault (Zero-Trust Secret Store)
+// 4. Azure Key Vault (Zero-Trust Secret Store, RBAC + Purge Protection)
 resource keyVault 'Microsoft.KeyVault/vaults@2023-07-01' = {
   name: '${replace(prefix, '-', '')}kv${uniqueSuffix}'
   location: location
@@ -66,7 +72,7 @@ resource keyVault 'Microsoft.KeyVault/vaults@2023-07-01' = {
   }
 }
 
-// 5. Azure Blob Storage Account (Zero-Disk Object Storage)
+// 5. Single Azure Storage Account (Blob + Queue + Table, Managed Identity RBAC)
 resource storageAccount 'Microsoft.Storage/storageAccounts@2023-01-01' = {
   name: '${replace(prefix, '-', '')}stg${uniqueSuffix}'
   location: location
@@ -82,7 +88,7 @@ resource storageAccount 'Microsoft.Storage/storageAccounts@2023-01-01' = {
   }
 }
 
-// Storage Containers: market, media, events, work
+// 5a. Blob Containers: market, audit
 resource blobService 'Microsoft.Storage/storageAccounts/blobServices@2023-01-01' = {
   parent: storageAccount
   name: 'default'
@@ -91,6 +97,48 @@ resource blobService 'Microsoft.Storage/storageAccounts/blobServices@2023-01-01'
 resource marketContainer 'Microsoft.Storage/storageAccounts/blobServices/containers@2023-01-01' = {
   parent: blobService
   name: 'market'
+}
+
+resource auditContainer 'Microsoft.Storage/storageAccounts/blobServices/containers@2023-01-01' = {
+  parent: blobService
+  name: 'audit'
+}
+
+// 5b. Storage Queues: inbound-work, inbound-dlq
+resource queueService 'Microsoft.Storage/storageAccounts/queueServices@2023-01-01' = {
+  parent: storageAccount
+  name: 'default'
+}
+
+resource inboundQueue 'Microsoft.Storage/storageAccounts/queueServices/queues@2023-01-01' = {
+  parent: queueService
+  name: 'inbound-work'
+}
+
+resource dlqQueue 'Microsoft.Storage/storageAccounts/queueServices/queues@2023-01-01' = {
+  parent: queueService
+  name: 'inbound-dlq'
+}
+
+// 5c. Storage Tables: InboundDedup, ClarificationSessions, DeliveryStatuses
+resource tableService 'Microsoft.Storage/storageAccounts/tableServices@2023-01-01' = {
+  parent: storageAccount
+  name: 'default'
+}
+
+resource dedupTable 'Microsoft.Storage/storageAccounts/tableServices/tables@2023-01-01' = {
+  parent: tableService
+  name: 'InboundDedup'
+}
+
+resource sessionsTable 'Microsoft.Storage/storageAccounts/tableServices/tables@2023-01-01' = {
+  parent: tableService
+  name: 'ClarificationSessions'
+}
+
+resource statusesTable 'Microsoft.Storage/storageAccounts/tableServices/tables@2023-01-01' = {
+  parent: tableService
+  name: 'DeliveryStatuses'
 }
 
 output environmentId string = containerAppsEnv.id

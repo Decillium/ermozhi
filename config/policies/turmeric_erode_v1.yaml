@@ -1,0 +1,107 @@
+policy_id: turmeric_erode
+policy_version: "1.0.0"
+default_locale: "ta-IN"
+
+scope:
+  crop: "Turmeric"
+  state: "Tamil Nadu"
+  district: "Erode"
+  source_resource_id: "35985678-0d79-46b4-9ed6-6f13308a1d24"
+
+thresholds:
+  # Canonical action boundaries (canonical_offer / reference_median)
+  sell_ratio: "0.90"         # >= 90% -> SELL
+  negotiate_ratio: "0.80"    # 80% <= ratio < 90% -> NEGOTIATE; < 80% -> HOLD
+  counter_target_ratio: "0.95"
+  min_extraction_confidence: 0.60
+  minor_uncertainty_confidence: 0.85
+
+evidence_gate:
+  freshness_sla_hours: 72
+  min_distinct_dates_fresh: 3
+  rolling_window_days: 14
+  elevated_volatility_pct: 10.0
+  severe_volatility_pct: 15.0
+  confidence_caps:
+    single_date: 50.0
+    limited_dates: 60.0
+    stale_data: 65.0
+    high_volatility: 70.0
+
+units:
+  canonical_unit: "quintal"
+  # Multiply price-per-unit by factor to obtain price-per-quintal (100 kg)
+  price_to_canonical_factor:
+    quintal: "1"
+    kg: "100"
+    kilogram: "100"
+    tonne: "0.1"
+    ton: "0.1"
+    bag: "1.5384615385"      # 65 kg standard turmeric bag (100 / 65)
+  # Multiply quantity-in-unit by factor to obtain quantity-in-quintals
+  quantity_to_canonical_factor:
+    quintal: "1"
+    kg: "0.01"
+    kilogram: "0.01"
+    tonne: "10"
+    ton: "10"
+    bag: "0.65"
+  aliases:
+    "quintal": "quintal"
+    "quintals": "quintal"
+    "qtl": "quintal"
+    "க்விண்டால்": "quintal"
+    "குவிண்டால்": "quintal"
+    "kg": "kg"
+    "kgs": "kg"
+    "kilo": "kg"
+    "kilogram": "kg"
+    "kilograms": "kg"
+    "கிலோ": "kg"
+    "tonne": "tonne"
+    "tonnes": "tonne"
+    "ton": "ton"
+    "tons": "ton"
+    "டன்": "tonne"
+    "bag": "bag"
+    "bags": "bag"
+    "மூட்டை": "bag"
+
+varieties:
+  Finger:
+    display_name_en: "Finger (Virali)"
+    display_name_ta: "விரலி மஞ்சள்"
+    synonyms:
+      - "finger"
+      - "virali"
+      - "விரலி"
+      - "விரலி மஞ்சள்"
+      - "நாட்டு"
+      - "நாட்டு மஞ்சள்"
+      - "nattu"
+      - "salem"
+      - "erode local"
+      - "local"
+      - "1st sort"
+  Bulb:
+    display_name_en: "Bulb (Kizhangu)"
+    display_name_ta: "கிழங்கு மஞ்சள்"
+    synonyms:
+      - "bulb"
+      - "gatta"
+      - "kizhangu"
+      - "கிழங்கு"
+      - "கிழங்கு மஞ்சள்"
+      - "முட்டை"
+      - "round"
+      - "2nd sort"
+
+session:
+  clarification_ttl_minutes: 15
+  max_turns: 3
+
+security:
+  max_text_chars: 2000
+  soft_text_chars: 500
+  max_audio_bytes: 16777216
+  max_audio_duration_seconds: 120

@@ -1,6 +1,6 @@
 apiVersion: 2023-05-01
 kind: Job
-name: ermozhi-job-media-cleanup
+name: ermozhi-job-retention-cleanup
 location: centralindia
 identity:
   type: SystemAssigned
@@ -15,14 +15,18 @@ properties:
   template:
     containers:
       - name: cleanup-runner
-        image: ${ACR_NAME}.azurecr.io/ermozhi-worker:${IMAGE_TAG}
+        image: ghcr.io/${GHCR_OWNER}/ermozhi:${IMAGE_TAG}
         command: ["python", "-m", "src.worker.jobs.cleanup"]
         resources:
           cpu: 0.25
           memory: 0.5Gi
         env:
-          - name: ENVIRONMENT
+          - name: APP_ENV
             value: "production"
+          - name: LOG_LEVEL
+            value: "INFO"
+          - name: STORAGE_MODE
+            value: "azure"
           - name: STORAGE_ACCOUNT_NAME
             value: "${STORAGE_ACCOUNT_NAME}"
           - name: RETENTION_DAYS
@@ -30,3 +34,4 @@ properties:
         securityContext:
           readOnlyRootFilesystem: true
           allowPrivilegeEscalation: false
+          runAsNonRoot: true

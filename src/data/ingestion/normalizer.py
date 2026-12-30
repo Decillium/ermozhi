@@ -1,152 +1,194 @@
-import re
+"""Hardened market record normalizer using shared `VarietyTaxonomy` and exact `Decimal`."""
+
+from __future__ import annotations
+
 import datetime
-from typing import Optional, Dict, Any, Tuple, List
+import re
+from decimal import Decimal, InvalidOperation
+from typing import Any
+
 from src.contracts.v1 import MarketObservation
+from src.policy import VarietyTaxonomy
+
+_ISO_DATE_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
+_DMY_SLASH_RE = re.compile(r"^\d{1,2}/\d{1,2}/\d{4}$")
+_DMY_DASH_RE = re.compile(r"^\d{1,2}-\d{1,2}-\d{4}$")
+_YMD_SLASH_RE = re.compile(r"^\d{4}/\d{1,2}/\d{1,2}$")
 
 
 class RecordNormalizationError(Exception):
-    """Raised when an individual market record fails validation."""
-    pass
+    """Raised when an individual raw market record fails validation."""
+
+
+def _get_present(raw: dict[str, Any], *keys: str) -> Any:
+    """Return the first value that exists and is not None (never skips falsy `0`!)."""
+    for key in keys:
+        if key in raw and raw[key] is not None:
+            return raw[key]
+    return None
+
+
+def parse_decimal_price(raw_value: Any, *, field_name: str) -> Decimal:
+    """Parse a finite positive `Decimal` price, rejecting NaN, Inf, 0, and negatives."""
+    if isinstance(raw_value, bool):
+        raise RecordNormalizationError(f"Boolean is invalid for {field_name}.")
+    text = str(raw_value).strip().replace(",", "")
+    if not text:
+        raise RecordNormalizationError(f"Empty {field_name}.")
+    try:
+        val = Decimal(text)
+    except InvalidOperation as exc:
+        raise RecordNormalizationError(f"Non-numeric {field_name}: '{raw_value}'") from exc
+
+    if not val.is_finite():
+        raise RecordNormalizationError(f"Non-finite {field_name}: '{raw_value}'")
+    if val <= 0:
+        raise RecordNormalizationError(f"Non-positive {field_name}: {val}")
+    return val
+
+
+def build_canonical_fingerprint(
+    *,
+    source: str,
+    state: str,
+    district: str,
+    market: str,
+    commodity: str,
+    variety: str,
+    grade: str,
+    arrival_date: str,
+) -> str:
+    """Single canonical deduplication key shared by batch dedup and curated merges.
+
+    Intentionally excludes `modal_price` so revised quotes for the same mandi/variety/grade/date
+    overwrite the prior entry instead of creating duplicates.
+    """
+    parts = (source, state, district, market, commodity, variety, grade, arrival_date)
+    return ":".join(part.strip().lower() for part in parts)
 
 
 class MarketRecordNormalizer:
-    """
-    Normalizes raw market observation records from external sources (AGMARKNET, data.gov.in).
-    Applies variety synonym mapping (including Tamil transliterations), flexible date parsing,
-    price coercion, and composite fingerprint deduplication.
-    """
+    """Normalizes raw mandi records using injected `VarietyTaxonomy` and strict validation."""
 
-    VARIETY_SYNONYMS: Dict[str, str] = {
-        # Finger variety aliases
-        "finger": "Finger",
-        "virali": "Finger",
-        "விரலி": "Finger",
-        "விரலி மஞ்சள்": "Finger",
-        "salem": "Finger",
-        "erode local": "Finger",
-        "local": "Finger",
-        "1st sort": "Finger",
-        # Bulb variety aliases
-        "bulb": "Bulb",
-        "gatta": "Bulb",
-        "kizhangu": "Bulb",
-        "கிழங்கு": "Bulb",
-        "கிழங்கு மஞ்சள்": "Bulb",
-        "round": "Bulb",
-        "2nd sort": "Bulb",
-    }
+    def __init__(self, taxonomy: VarietyTaxonomy) -> None:
+        self.taxonomy = taxonomy
 
-    @classmethod
-    def normalize_variety(cls, raw_variety: Optional[str]) -> Optional[str]:
-        """Maps Tamil, English, and local mandi variety aliases to canonical 'Finger' or 'Bulb'."""
-        if not raw_variety:
-            return None
-        clean = raw_variety.strip().lower()
-        if clean in cls.VARIETY_SYNONYMS:
-            return cls.VARIETY_SYNONYMS[clean]
-
-        for synonym, canonical in cls.VARIETY_SYNONYMS.items():
-            if synonym in clean or clean in synonym:
-                return canonical
-        return raw_variety.strip().title()
+    def normalize_variety(self, raw_variety: str | None) -> str | None:
+        """Delegate variety alias resolution to the shared word-boundary taxonomy."""
+        return self.taxonomy.normalize_variety(raw_variety)
 
     @classmethod
     def parse_arrival_date(cls, raw_date: Any) -> str:
-        """
-        Parses various date formats ('DD/MM/YYYY', 'YYYY-MM-DD', 'DD-MM-YYYY', 'YYYY/MM/DD')
-        into canonical 'YYYY-MM-DD'.
-        """
-        if not raw_date:
+        """Parse DD/MM/YYYY, YYYY-MM-DD, DD-MM-YYYY, or YYYY/MM/DD into ISO YYYY-MM-DD."""
+        if raw_date is None or not str(raw_date).strip():
             raise RecordNormalizationError("Arrival date is empty.")
 
-        date_str = str(raw_date).strip().split("T")[0]
+        date_str = str(raw_date).strip().split("T", 1)[0]
 
-        # Standard YYYY-MM-DD
-        if re.match(r"^\d{4}-\d{2}-\d{2}$", date_str):
+        if _ISO_DATE_RE.fullmatch(date_str):
             y, m, d = map(int, date_str.split("-"))
-            cls._validate_calendar_date(y, m, d)
-            return date_str
-
-        # DD/MM/YYYY
-        if re.match(r"^\d{1,2}/\d{1,2}/\d{4}$", date_str):
+        elif _DMY_SLASH_RE.fullmatch(date_str):
             d, m, y = map(int, date_str.split("/"))
-            cls._validate_calendar_date(y, m, d)
-            return f"{y:04d}-{m:02d}-{d:02d}"
-
-        # DD-MM-YYYY
-        if re.match(r"^\d{1,2}-\d{1,2}-\d{4}$", date_str):
+        elif _DMY_DASH_RE.fullmatch(date_str):
             d, m, y = map(int, date_str.split("-"))
-            cls._validate_calendar_date(y, m, d)
-            return f"{y:04d}-{m:02d}-{d:02d}"
-
-        # YYYY/MM/DD
-        if re.match(r"^\d{4}/\d{1,2}/\d{1,2}$", date_str):
+        elif _YMD_SLASH_RE.fullmatch(date_str):
             y, m, d = map(int, date_str.split("/"))
-            cls._validate_calendar_date(y, m, d)
-            return f"{y:04d}-{m:02d}-{d:02d}"
+        else:
+            raise RecordNormalizationError(f"Unrecognized date format: '{raw_date}'")
 
-        raise RecordNormalizationError(f"Unrecognized date format: '{raw_date}'")
+        try:
+            parsed = datetime.date(y, m, d)
+        except ValueError as exc:
+            raise RecordNormalizationError(f"Invalid calendar date ({y}-{m}-{d}): {exc}") from exc
+
+        return parsed.isoformat()
+
+    def generate_fingerprint(self, record: dict[str, Any], *, source: str) -> str:
+        """Generate the canonical composite fingerprint for a raw market record."""
+        state = str(_get_present(record, "state", "State") or "Tamil Nadu")
+        district = str(_get_present(record, "district", "District") or "Erode")
+        market = str(_get_present(record, "market", "Market") or district)
+        commodity = str(_get_present(record, "commodity", "Commodity") or "Turmeric")
+        raw_var = _get_present(record, "variety", "Variety")
+        canonical_var = self.normalize_variety(str(raw_var) if raw_var is not None else None)
+        if canonical_var is None:
+            raise RecordNormalizationError(f"Unrecognized or missing variety: '{raw_var}'")
+        grade = str(_get_present(record, "grade", "Grade") or "FAQ")
+        date_str = self.parse_arrival_date(
+            _get_present(record, "arrival_date", "Arrival_Date", "date")
+        )
+        return build_canonical_fingerprint(
+            source=source,
+            state=state,
+            district=district,
+            market=market,
+            commodity=commodity,
+            variety=canonical_var,
+            grade=grade,
+            arrival_date=date_str,
+        )
 
     @staticmethod
-    def _validate_calendar_date(y: int, m: int, d: int) -> None:
+    def fingerprint_from_curated_row(row: dict[str, Any]) -> str:
+        """Generate the exact same canonical fingerprint from a persisted curated record."""
+        return build_canonical_fingerprint(
+            source=str(row.get("source") or "DATA_GOV_IN"),
+            state=str(row.get("state") or "Tamil Nadu"),
+            district=str(row.get("district") or "Erode"),
+            market=str(row.get("market") or row.get("district") or "Erode"),
+            commodity=str(row.get("commodity") or "Turmeric"),
+            variety=str(row.get("variety") or ""),
+            grade=str(row.get("grade") or "FAQ"),
+            arrival_date=str(row.get("date") or ""),
+        )
+
+    def normalize_record(
+        self,
+        raw: dict[str, Any],
+        *,
+        source: str = "DATA_GOV_IN",
+    ) -> tuple[MarketObservation | None, str | None, str | None]:
+        """Validate a raw record -> `(observation, canonical_variety, error_reason)`."""
         try:
-            datetime.date(y, m, d)
-        except ValueError as e:
-            raise RecordNormalizationError(f"Invalid calendar date ({y}-{m}-{d}): {e}")
+            raw_var = _get_present(raw, "variety", "Variety")
+            canonical_var = self.normalize_variety(str(raw_var) if raw_var is not None else None)
+            if canonical_var is None:
+                return None, None, f"Unrecognized or missing variety: '{raw_var}'"
 
-    @classmethod
-    def generate_fingerprint(cls, record: Dict[str, Any], source: str) -> str:
-        """
-        Generates a deterministic composite fingerprint for record deduplication:
-        source + state + district + market + commodity + variety + grade + arrival_date
-        """
-        state = str(record.get("state") or record.get("State") or "Tamil Nadu").strip().lower()
-        district = str(record.get("district") or record.get("District") or "Erode").strip().lower()
-        market = str(record.get("market") or record.get("Market") or district).strip().lower()
-        commodity = str(record.get("commodity") or record.get("Commodity") or "Turmeric").strip().lower()
-        raw_var = str(record.get("variety") or record.get("Variety") or "Finger").strip()
-        variety = (cls.normalize_variety(raw_var) or raw_var).lower()
-        grade = str(record.get("grade") or record.get("Grade") or "FAQ").strip().lower()
-        date_str = cls.parse_arrival_date(record.get("arrival_date") or record.get("Arrival_Date") or record.get("date"))
-
-        return f"{source.lower()}:{state}:{district}:{market}:{commodity}:{variety}:{grade}:{date_str}"
-
-    @classmethod
-    def normalize_record(cls, raw: Dict[str, Any], source: str = "AGMARKNET") -> Tuple[Optional[MarketObservation], Optional[str]]:
-        """
-        Normalizes and validates a single raw market observation record into a canonical MarketObservation.
-        Returns (observation, None) on success, or (None, failure_reason) on validation failure.
-        """
-        try:
-            # 1. Price extraction and validation
-            raw_modal = raw.get("modal_price") or raw.get("Modal_Price") or raw.get("modal")
+            raw_modal = _get_present(raw, "modal_price", "Modal_Price", "modal")
             if raw_modal is None:
-                return None, "Missing modal price"
-            try:
-                modal_price = float(raw_modal)
-            except (ValueError, TypeError):
-                return None, f"Non-numeric modal price: {raw_modal}"
+                return None, None, "Missing modal price"
+            modal_price = parse_decimal_price(raw_modal, field_name="modal_price")
 
-            if modal_price <= 0:
-                return None, f"Non-positive modal price: {modal_price}"
+            min_price: Decimal | None = None
+            raw_min = _get_present(raw, "min_price", "Min_Price")
+            if raw_min is not None and str(raw_min).strip() != "":
+                min_price = parse_decimal_price(raw_min, field_name="min_price")
 
-            # 2. Min / Max prices
-            raw_min = raw.get("min_price") or raw.get("Min_Price")
-            min_price = float(raw_min) if raw_min is not None and str(raw_min).strip() != "" else None
-            if min_price is not None and min_price <= 0:
-                min_price = None
+            max_price: Decimal | None = None
+            raw_max = _get_present(raw, "max_price", "Max_Price")
+            if raw_max is not None and str(raw_max).strip() != "":
+                max_price = parse_decimal_price(raw_max, field_name="max_price")
 
-            raw_max = raw.get("max_price") or raw.get("Max_Price")
-            max_price = float(raw_max) if raw_max is not None and str(raw_max).strip() != "" else None
-            if max_price is not None and max_price <= 0:
-                max_price = None
+            if min_price is not None and min_price > modal_price:
+                return (
+                    None,
+                    None,
+                    f"min_price ({min_price}) exceeds modal_price ({modal_price})",
+                )
+            if max_price is not None and max_price < modal_price:
+                return (
+                    None,
+                    None,
+                    f"max_price ({max_price}) is below modal_price ({modal_price})",
+                )
 
-            # 3. Date validation
-            raw_date = raw.get("arrival_date") or raw.get("Arrival_Date") or raw.get("date")
-            date_str = cls.parse_arrival_date(raw_date)
-
-            # 4. Market / Mandi location
-            market_name = str(raw.get("market") or raw.get("Market") or raw.get("district") or raw.get("District") or "Erode").strip()
+            date_str = self.parse_arrival_date(
+                _get_present(raw, "arrival_date", "Arrival_Date", "date")
+            )
+            market_name = str(
+                _get_present(raw, "market", "Market", "district", "District") or "Erode"
+            ).strip()
 
             obs = MarketObservation(
                 date=date_str,
@@ -156,9 +198,6 @@ class MarketRecordNormalizer:
                 market=market_name,
                 source=source,
             )
-            return obs, None
-
-        except RecordNormalizationError as e:
-            return None, str(e)
-        except Exception as e:
-            return None, f"Unexpected error during normalization: {e}"
+            return obs, canonical_var, None
+        except (RecordNormalizationError, ValueError) as exc:
+            return None, None, str(exc)

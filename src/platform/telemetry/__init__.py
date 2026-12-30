@@ -1,19 +1,29 @@
+"""Platform telemetry exports: PII/BSUID/secret masking and root-safe tracing."""
+
 from src.platform.telemetry.masking import (
+    PIIMaskingFilter,
+    mask_bsuid,
     mask_phone_number,
+    mask_secrets_in_text,
     mask_sensitive_payload,
-    PIIMaskingFilter
+    sanitize_log_text,
 )
 from src.platform.telemetry.tracer import (
-    TelemetryManager,
     ContextCorrelationFilter,
-    correlation_ctx
+    StructuredJsonFormatter,
+    TelemetryManager,
+    correlation_ctx,
 )
 
 __all__ = [
-    "mask_phone_number",
-    "mask_sensitive_payload",
-    "PIIMaskingFilter",
-    "TelemetryManager",
     "ContextCorrelationFilter",
-    "correlation_ctx"
+    "PIIMaskingFilter",
+    "StructuredJsonFormatter",
+    "TelemetryManager",
+    "correlation_ctx",
+    "mask_bsuid",
+    "mask_phone_number",
+    "mask_secrets_in_text",
+    "mask_sensitive_payload",
+    "sanitize_log_text",
 ]

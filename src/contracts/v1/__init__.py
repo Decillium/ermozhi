@@ -1,56 +1,106 @@
-"""
-Canonical Data Contracts (v1) for Ermozhi.
-Defines immutable, strongly-typed Pydantic schemas across all layer boundaries.
-"""
+"""Canonical v2-aligned Data Contracts (v1 package namespace) for Ermozhi."""
 
+from src.contracts.v1.common import (
+    ALLOWED_UNITS,
+    BSUID_PATTERN,
+    E164_DIGITS_PATTERN,
+    DeliveryTarget,
+    EncryptedDeliveryTarget,
+    Money,
+    Quantity,
+)
+from src.contracts.v1.decision import (
+    ActionType,
+    ConfidenceBand,
+    ConfidenceDetail,
+    DecisionAction,
+    DecisionEvidence,
+    DecisionExplanation,
+    DecisionInput,
+    DecisionOutput,
+    ReasonCode,
+    RiskAssessment,
+    RiskLevel,
+    ScoreBreakdown,
+)
 from src.contracts.v1.events import (
-    ProcessingStatus,
-    InboundInput,
     CanonicalInboundMessage,
     EventEnvelope,
+    InboundInput,
+    ProcessingStatus,
+    ReplayMetadata,
+    WorkItemEnvelope,
 )
-
 from src.contracts.v1.intelligence import (
     ExtractionIntent,
     IntelligenceInput,
     IntelligenceOutput,
 )
-
-from src.contracts.v1.market import (
-    DataFreshnessState,
-    FreshnessStatus,
-    MarketObservation,
-    MarketAggregates,
-    MarketDataSnapshot,
-    MarketSnapshot,
-)
-
-from src.contracts.v1.decision import (
-    ActionType,
-    DecisionAction,
-    RiskLevel,
-    ConfidenceBand,
-    ReasonCode,
-    Money,
-    Quantity,
-    DecisionExplanation,
-    DecisionInput,
-    DecisionOutput,
-    ConfidenceStr,
-)
-
 from src.contracts.v1.language import (
     FallbackStatus,
     LanguageInput,
     LanguageOutput,
 )
+from src.contracts.v1.market import (
+    DataFreshnessState,
+    FreshnessStatus,
+    MarketAggregates,
+    MarketDataSnapshot,
+    MarketObservation,
+    MarketSnapshot,
+)
+from src.contracts.v1.policy import (
+    ConfidenceCapsConfig,
+    EvidenceGateConfig,
+    PolicyConfig,
+    ScopeConfig,
+    SecurityPolicy,
+    SessionPolicy,
+    ThresholdPolicy,
+    UnitConversionConfig,
+    VarietyConfig,
+)
+from src.contracts.v1.security import (
+    SecurityRiskLevel,
+    SecurityVerdict,
+)
+from src.contracts.v1.session import (
+    ClarificationSession,
+    DraftExtraction,
+)
 
 __all__ = [
+    # Common
+    "ALLOWED_UNITS",
+    "BSUID_PATTERN",
+    "E164_DIGITS_PATTERN",
+    "DeliveryTarget",
+    "EncryptedDeliveryTarget",
+    "Money",
+    "Quantity",
+    # Security
+    "SecurityRiskLevel",
+    "SecurityVerdict",
+    # Session
+    "ClarificationSession",
+    "DraftExtraction",
+    # Policy
+    "ConfidenceCapsConfig",
+    "EvidenceGateConfig",
+    "PolicyConfig",
+    "ScopeConfig",
+    "SecurityPolicy",
+    "SessionPolicy",
+    "ThresholdPolicy",
+    "UnitConversionConfig",
+    "VarietyConfig",
     # Events
-    "ProcessingStatus",
-    "InboundInput",
     "CanonicalInboundMessage",
     "EventEnvelope",
+    "InboundInput",
+    "ProcessingStatus",
+    "ReplayMetadata",
+    "WorkItemEnvelope",
     # Intelligence
     "ExtractionIntent",
     "IntelligenceInput",
@@ -58,22 +108,23 @@ __all__ = [
     # Market
     "DataFreshnessState",
     "FreshnessStatus",
-    "MarketObservation",
     "MarketAggregates",
     "MarketDataSnapshot",
+    "MarketObservation",
     "MarketSnapshot",
     # Decision
     "ActionType",
-    "DecisionAction",
-    "RiskLevel",
     "ConfidenceBand",
-    "ReasonCode",
-    "Money",
-    "Quantity",
+    "ConfidenceDetail",
+    "DecisionAction",
+    "DecisionEvidence",
     "DecisionExplanation",
     "DecisionInput",
     "DecisionOutput",
-    "ConfidenceStr",
+    "ReasonCode",
+    "RiskAssessment",
+    "RiskLevel",
+    "ScoreBreakdown",
     # Language
     "FallbackStatus",
     "LanguageInput",

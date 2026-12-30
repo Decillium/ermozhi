@@ -1,133 +1,155 @@
-import uuid
+"""Policy-driven snapshot builder and versioned-first async Blob publisher."""
+
+from __future__ import annotations
+
 import datetime
-import statistics
 import logging
-from typing import List, Dict, Any, Optional
+import statistics
+import uuid
+from decimal import ROUND_HALF_UP, Decimal
 
 from src.contracts.v1 import (
     DataFreshnessState,
-    MarketObservation,
     MarketAggregates,
     MarketDataSnapshot,
+    MarketObservation,
+    PolicyConfig,
 )
-from src.data.storage.blob_repo import BlobPathBuilder, BlobStorageRepository
+from src.platform.azure_storage import BlobPathBuilder
+from src.platform.ports import ObjectStore
 
-logger = logging.getLogger("SnapshotPublisher")
+logger = logging.getLogger(__name__)
+
+_PRICE_QUANTUM = Decimal("0.01")
 
 
 class SnapshotPublisher:
-    """
-    Calculates statistical aggregates, enforces freshness SLAs,
-    and publishes immutable market snapshots to Azure Blob Storage.
+    """Computes Decimal market aggregates, enforces freshness SLAs, and publishes atomically.
+
+    Publishes the **immutable versioned snapshot FIRST**, then updates the `latest.json`
+    pointer so readers never observe a pointer without its corresponding immutable artifact.
     """
 
-    FRESHNESS_SLA_HOURS: int = 72
-    MIN_DISTINCT_DATES_FOR_FRESH: int = 3
+    def __init__(
+        self,
+        object_store: ObjectStore,
+        policy: PolicyConfig,
+        *,
+        container: str = "market",
+    ) -> None:
+        self.object_store = object_store
+        self.policy = policy
+        self.container = container
 
-    @classmethod
     def build_snapshot(
-        cls,
+        self,
+        *,
         commodity: str,
         variety: str,
         district: str,
-        observations: List[MarketObservation],
-        snapshot_id: Optional[str] = None,
-        reference_time: Optional[datetime.datetime] = None
+        observations: list[MarketObservation],
+        snapshot_id: str | None = None,
+        reference_time: datetime.datetime | None = None,
     ) -> MarketDataSnapshot:
-        """
-        Builds a canonical MarketDataSnapshot from a list of normalized MarketObservation records.
-        """
-        now = reference_time or datetime.datetime.now(datetime.timezone.utc)
+        """Build a canonical immutable `MarketDataSnapshot` from normalized observations."""
+        now = reference_time or datetime.datetime.now(datetime.UTC)
+        ref_date = now.date()
         snap_id = snapshot_id or f"snap_{uuid.uuid4().hex[:12]}"
+        gate = self.policy.evidence_gate
 
-        # Filter and sort observations by date descending
-        valid_obs = [
-            obs for obs in observations
-            if obs.modal_price > 0
-        ]
+        valid_obs = [obs for obs in observations if obs.modal_price > 0]
         valid_obs.sort(key=lambda o: o.date, reverse=True)
 
-        # 1. Zero observations case -> UNAVAILABLE
         if not valid_obs:
-            empty_aggs = MarketAggregates(
-                median=0.0,
-                mean=0.0,
-                min=0.0,
-                max=0.0,
-                volatility=0.0,
-                trend="STABLE"
+            return MarketDataSnapshot(
+                snapshot_id=snap_id,
+                crop=commodity,
+                variety=variety,
+                district=district,
+                observations=(),
+                aggregates=MarketAggregates(
+                    median=Decimal("0"),
+                    mean=Decimal("0"),
+                    min=Decimal("0"),
+                    max=Decimal("0"),
+                    volatility=0.0,
+                    trend="STABLE",
+                ),
+                observation_count=0,
+                distinct_date_count=0,
+                observed_at="",
+                retrieved_at=now.isoformat(),
+                freshness_status=DataFreshnessState.UNAVAILABLE,
+                quality_status="QUARANTINED",
+            )
+
+        # Reject/quarantine future-dated observations (never let future dates bypass freshness)
+        future_obs = [obs for obs in valid_obs if datetime.date.fromisoformat(obs.date) > ref_date]
+        prices_dec = [obs.modal_price for obs in valid_obs]
+        prices_float = [float(p) for p in prices_dec]
+        unique_dates = sorted({obs.date for obs in valid_obs}, reverse=True)
+        distinct_date_count = len(unique_dates)
+
+        med_price = Decimal(str(statistics.median(prices_dec))).quantize(
+            _PRICE_QUANTUM, rounding=ROUND_HALF_UP
+        )
+        mean_float = statistics.mean(prices_float)
+        mean_price = Decimal(str(mean_float)).quantize(_PRICE_QUANTUM, rounding=ROUND_HALF_UP)
+        stdev_float = statistics.stdev(prices_float) if len(prices_float) > 1 else 0.0
+        volatility = round((stdev_float / mean_float) * 100.0, 2) if mean_float > 0 else 0.0
+
+        trend = "STABLE"
+        if distinct_date_count >= gate.min_distinct_dates_fresh:
+            mid = len(unique_dates) // 2
+            recent_dates = set(unique_dates[:mid])
+            older_dates = set(unique_dates[mid:])
+            recent_prices = [o.modal_price for o in valid_obs if o.date in recent_dates]
+            older_prices = [o.modal_price for o in valid_obs if o.date in older_dates]
+            if recent_prices and older_prices:
+                rec_med = Decimal(str(statistics.median(recent_prices)))
+                old_med = Decimal(str(statistics.median(older_prices)))
+                if old_med > 0:
+                    pct_change = ((rec_med - old_med) / old_med) * Decimal("100")
+                    if pct_change >= Decimal("2"):
+                        trend = "RISING"
+                    elif pct_change <= Decimal("-2"):
+                        trend = "FALLING"
+
+        aggregates = MarketAggregates(
+            median=med_price,
+            mean=mean_price,
+            min=min(prices_dec).quantize(_PRICE_QUANTUM, rounding=ROUND_HALF_UP),
+            max=max(prices_dec).quantize(_PRICE_QUANTUM, rounding=ROUND_HALF_UP),
+            volatility=volatility,
+            trend=trend,
+        )
+
+        latest_date = datetime.date.fromisoformat(unique_dates[0])
+        if future_obs or latest_date > ref_date:
+            logger.warning(
+                "Detected future-dated observation(s) (latest=%s > ref=%s); quarantining snapshot.",
+                latest_date.isoformat(),
+                ref_date.isoformat(),
             )
             return MarketDataSnapshot(
                 snapshot_id=snap_id,
                 crop=commodity,
                 variety=variety,
                 district=district,
-                observations=[],
-                aggregates=empty_aggs,
-                observation_count=0,
-                distinct_date_count=0,
-                observed_at=now.strftime("%Y-%m-%d"),
+                observations=tuple(valid_obs),
+                aggregates=aggregates,
+                observation_count=len(valid_obs),
+                distinct_date_count=distinct_date_count,
+                observed_at=latest_date.isoformat(),
                 retrieved_at=now.isoformat(),
-                freshness_status=DataFreshnessState.UNAVAILABLE,
-                quality_status="QUARANTINED"
+                freshness_status=DataFreshnessState.INSUFFICIENT,
+                quality_status="QUARANTINED",
             )
 
-        # 2. Extract modal prices and dates
-        prices = [obs.modal_price for obs in valid_obs]
-        dates = [obs.date for obs in valid_obs]
-        unique_dates = sorted(list(set(dates)), reverse=True)
-        distinct_date_count = len(unique_dates)
-        observation_count = len(valid_obs)
-
-        # 3. Statistical Calculations
-        med_price = float(statistics.median(prices))
-        mean_price = float(statistics.mean(prices))
-        min_price = min(prices)
-        max_price = max(prices)
-        stdev_price = float(statistics.stdev(prices)) if len(prices) > 1 else 0.0
-        volatility = round((stdev_price / mean_price) * 100.0, 2) if mean_price > 0 else 0.0
-
-        # 4. Trend Determination
-        trend = "STABLE"
-        if distinct_date_count >= 3:
-            mid = len(unique_dates) // 2
-            recent_dates = set(unique_dates[:mid])
-            older_dates = set(unique_dates[mid:])
-
-            recent_prices = [obs.modal_price for obs in valid_obs if obs.date in recent_dates]
-            older_prices = [obs.modal_price for obs in valid_obs if obs.date in older_dates]
-
-            if recent_prices and older_prices:
-                rec_med = statistics.median(recent_prices)
-                old_med = statistics.median(older_prices)
-                pct_change = ((rec_med - old_med) / old_med) * 100.0 if old_med > 0 else 0.0
-                if pct_change >= 2.0:
-                    trend = "RISING"
-                elif pct_change <= -2.0:
-                    trend = "FALLING"
-
-        aggregates = MarketAggregates(
-            median=round(med_price, 2),
-            mean=round(mean_price, 2),
-            min=round(min_price, 2),
-            max=round(max_price, 2),
-            volatility=volatility,
-            trend=trend
-        )
-
-        # 5. Freshness Evaluation
-        latest_date_str = unique_dates[0]
-        try:
-            latest_date = datetime.date.fromisoformat(latest_date_str)
-            ref_date = now.date() if isinstance(now, datetime.datetime) else now
-            age_days = (ref_date - latest_date).days
-            age_hours = age_days * 24
-        except Exception:
-            age_hours = 0
-
-        if age_hours > cls.FRESHNESS_SLA_HOURS:
+        age_hours = (ref_date - latest_date).days * 24
+        if age_hours > gate.freshness_sla_hours:
             freshness = DataFreshnessState.STALE
-        elif distinct_date_count < cls.MIN_DISTINCT_DATES_FOR_FRESH:
+        elif distinct_date_count < gate.min_distinct_dates_fresh:
             freshness = DataFreshnessState.INSUFFICIENT
         else:
             freshness = DataFreshnessState.FRESH
@@ -137,49 +159,51 @@ class SnapshotPublisher:
             crop=commodity,
             variety=variety,
             district=district,
-            observations=valid_obs,
+            observations=tuple(valid_obs),
             aggregates=aggregates,
-            observation_count=observation_count,
+            observation_count=len(valid_obs),
             distinct_date_count=distinct_date_count,
-            observed_at=latest_date_str,
+            observed_at=latest_date.isoformat(),
             retrieved_at=now.isoformat(),
             freshness_status=freshness,
-            quality_status="APPROVED"
+            quality_status="APPROVED",
         )
 
-    @classmethod
-    def publish(
-        cls,
+    async def publish(
+        self,
         snapshot: MarketDataSnapshot,
-        repository: BlobStorageRepository,
-        batch_id: Optional[str] = None
-    ) -> Dict[str, str]:
-        """
-        Publishes the snapshot to Blob Storage:
-        1. Atomic overwrite of 'latest.json'.
-        2. Append immutable versioned snapshot.
-        """
+        *,
+        batch_id: str | None = None,
+        reference_time: datetime.datetime | None = None,
+    ) -> dict[str, str]:
+        """Publish immutable versioned blob FIRST, then update `latest.json` pointer."""
         bid = batch_id or uuid.uuid4().hex[:8]
-        timestamp_str = datetime.datetime.now(datetime.timezone.utc).strftime("%Y%m%dT%H%M%SZ")
+        ts = (reference_time or datetime.datetime.now(datetime.UTC)).strftime("%Y%m%dT%H%M%SZ")
 
-        latest_path = BlobPathBuilder.snapshot_latest_path(
-            commodity=snapshot.crop,
-            variety=snapshot.variety,
-            district=snapshot.district
-        )
-        versioned_path = BlobPathBuilder.snapshot_versioned_path(
+        versioned_path = BlobPathBuilder.market_snapshot_versioned_path(
             commodity=snapshot.crop,
             variety=snapshot.variety,
             district=snapshot.district,
-            timestamp_str=timestamp_str,
-            batch_id=bid
+            timestamp_str=ts,
+            batch_id=bid,
+        )
+        latest_path = BlobPathBuilder.market_snapshot_latest_path(
+            commodity=snapshot.crop,
+            variety=snapshot.variety,
+            district=snapshot.district,
         )
 
-        snapshot_dict = snapshot.model_dump()
+        payload = snapshot.model_dump(mode="json")
 
-        # Save both latest and versioned blobs
-        repository.save_json(latest_path, snapshot_dict)
-        repository.save_json(versioned_path, snapshot_dict)
+        # 1. Immutable versioned snapshot first
+        await self.object_store.put_json(self.container, versioned_path, payload)
+        # 2. Update latest pointer only after versioned artifact succeeds
+        await self.object_store.put_json(self.container, latest_path, payload)
 
-        logger.info(f"Published snapshot '{snapshot.snapshot_id}' to '{latest_path}' and '{versioned_path}'.")
-        return {"latest": latest_path, "versioned": versioned_path}
+        logger.info(
+            "Published snapshot %s (versioned=%s, latest=%s)",
+            snapshot.snapshot_id,
+            versioned_path,
+            latest_path,
+        )
+        return {"versioned": versioned_path, "latest": latest_path}

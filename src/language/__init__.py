@@ -1,9 +1,13 @@
+"""Language Layer package exports."""
+
+from src.language.engine import LanguageEngine, RenderedResponse
 from src.language.templates import LanguageTemplateEngine
-from src.language.tts import TTSAdapter
-from src.language.engine import LanguageEngine
+from src.language.tts import TTSAdapter, TTSSynthesisError
 
 __all__ = [
-    "LanguageTemplateEngine",
-    "TTSAdapter",
     "LanguageEngine",
+    "LanguageTemplateEngine",
+    "RenderedResponse",
+    "TTSAdapter",
+    "TTSSynthesisError",
 ]

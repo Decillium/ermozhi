@@ -23,27 +23,47 @@ properties:
       - name: meta-verify-token
         keyVaultUrl: https://${KEY_VAULT_NAME}.vault.azure.net/secrets/meta-verify-token
         identity: system
+      - name: participant-hmac-key-b64
+        keyVaultUrl: https://${KEY_VAULT_NAME}.vault.azure.net/secrets/participant-hmac-key-b64
+        identity: system
+      - name: target-encryption-keys-json
+        keyVaultUrl: https://${KEY_VAULT_NAME}.vault.azure.net/secrets/target-encryption-keys-json
+        identity: system
+      - name: active-encryption-key-id
+        keyVaultUrl: https://${KEY_VAULT_NAME}.vault.azure.net/secrets/active-encryption-key-id
+        identity: system
   template:
     containers:
       - name: gateway
-        image: ${ACR_NAME}.azurecr.io/ermozhi-gateway:${IMAGE_TAG}
+        image: ghcr.io/${GHCR_OWNER}/ermozhi:${IMAGE_TAG}
         resources:
           cpu: 0.25
           memory: 0.5Gi
         env:
           - name: PORT
             value: "8080"
-          - name: ENVIRONMENT
+          - name: APP_ENV
             value: "production"
+          - name: LOG_LEVEL
+            value: "INFO"
+          - name: STORAGE_MODE
+            value: "azure"
           - name: STORAGE_ACCOUNT_NAME
             value: "${STORAGE_ACCOUNT_NAME}"
           - name: META_APP_SECRET
             secretRef: meta-app-secret
           - name: META_VERIFY_TOKEN
             secretRef: meta-verify-token
+          - name: PARTICIPANT_HMAC_KEY_B64
+            secretRef: participant-hmac-key-b64
+          - name: TARGET_ENCRYPTION_KEYS_JSON
+            secretRef: target-encryption-keys-json
+          - name: ACTIVE_ENCRYPTION_KEY_ID
+            secretRef: active-encryption-key-id
         securityContext:
           readOnlyRootFilesystem: true
           allowPrivilegeEscalation: false
+          runAsNonRoot: true
         probes:
           - type: Liveness
             httpGet:
